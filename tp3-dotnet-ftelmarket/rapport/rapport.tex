@@ -1,0 +1,420 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[french]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{needspace}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{urnviolet}{HTML}{523577}
+\definecolor{codebg}{HTML}{F6F6FA}
+\definecolor{kw}{HTML}{1F4FB5}
+\definecolor{str}{HTML}{2E7D32}
+\definecolor{cmt}{HTML}{7A7A7A}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{kw}\bfseries,
+  stringstyle=\color{str},
+  commentstyle=\color{cmt}\itshape,
+  backgroundcolor=\color{codebg},
+  frame=leftline,
+  rulecolor=\color{urnviolet},
+  framerule=2pt,
+  xleftmargin=6pt,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  aboveskip=6pt,
+  belowskip=4pt,
+  literate={é}{{\'e}}1 {è}{{\`e}}1 {à}{{\`a}}1 {ç}{{\c{c}}}1 {ê}{{\^e}}1 {ù}{{\`u}}1
+}
+\lstdefinestyle{cs}{language=[Sharp]C, morekeywords={var,async,await,record,init}}
+\lstdefinestyle{sql}{language=SQL, morekeywords={LIMIT,OFFSET,RETURNING,ILIKE}}
+
+\titleformat{\section}{\Large\bfseries\color{urnviolet}}{\thesection}{1em}{}
+\titleformat*{\subsection}{\normalsize\bfseries}
+\titlespacing*{\subsection}{0pt}{14pt}{4pt}
+
+\newcommand{\q}[2]{\Needspace{6\baselineskip}\subsection*{Q#1. #2}\phantomsection\addcontentsline{toc}{subsection}{Q#1. #2}}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small TP3 -- Entity Framework Core et performances}
+\rhead{\small Oussama Cherguelaine -- M2 GIL}
+\cfoot{\thepage}
+\setlength{\headheight}{14pt}
+
+\sloppy
+\begin{document}
+
+\begin{titlepage}
+  \centering
+  \includegraphics[width=0.55\textwidth]{logo_rouen.png}\par
+  \vspace{1.2cm}
+  {\large UFR Sciences et Techniques\par}
+  {\large Master 2 Génie de l'Informatique et Logiciel (GIL)\par}
+  \vspace{2.5cm}
+  {\color{urnviolet}\rule{\linewidth}{1.5pt}\par}
+  \vspace{0.4cm}
+  {\Huge\bfseries TP3 -- Entity Framework Core\par}
+  \vspace{0.2cm}
+  {\Huge\bfseries et performances\par}
+  \vspace{0.3cm}
+  {\Large Projet FTEL Market -- .NET\par}
+  \vspace{0.4cm}
+  {\color{urnviolet}\rule{\linewidth}{1.5pt}\par}
+  \vspace{2.5cm}
+  \begin{minipage}[t]{0.45\textwidth}
+    \raggedright
+    \textbf{Réalisé par :}\\[2pt]
+    Oussama \textsc{Cherguelaine}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.45\textwidth}
+    \raggedleft
+    \textbf{Encadrants :}\\[2pt]
+    Chris F., Gauthier C.,\\
+    Loïck B., Maxime R.
+  \end{minipage}
+  \vfill
+  {\large Module : Développement .NET\par}
+  \vspace{0.3cm}
+  {Outils : .NET 10, EF Core 10, PostgreSQL 17\par}
+  \vspace{0.3cm}
+  {Année universitaire 2026 -- 2027\par}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+\section{Mise en place}
+
+Pour ce TP je suis reparti de l'API du TP1 (dossier \texttt{tp3-dotnet-ftelmarket/FTELMarket}), en passant de SQL Server à PostgreSQL puisque le \texttt{DataSeeder} fourni utilise du SQL propre à PostgreSQL (\texttt{TRUNCATE ... RESTART IDENTITY}, \texttt{pg\_get\_serial\_sequence}). La base tourne dans un conteneur Docker (\texttt{docker compose up -d}), exposé sur le port 5433 car le 5432 était déjà occupé sur ma machine.
+
+\paragraph{Modèle.} L'entité \texttt{User} du TP1 est remplacée par \texttt{Seller}, et j'ai ajouté \texttt{Review}, \texttt{Customer}, \texttt{Order} et \texttt{OrderLine} conformément au sujet. Toutes les propriétés de navigation sont \texttt{virtual} pour le lazy loading de la partie 7. Comme au TP1, la configuration est découpée en une classe \texttt{IEntityTypeConfiguration<T>} par entité, chargées par \texttt{ApplyConfigurationsFromAssembly}. Les points demandés :
+\begin{itemize}
+  \item \textbf{FullName} : colonne générée par PostgreSQL, jamais écrite par l'application (c'est pour ça que le seeder l'exclut du bulk insert).
+\begin{lstlisting}[style=cs]
+builder.Property(e => e.FullName)
+    .HasComputedColumnSql("\"FirstName\" || ' ' || \"LastName\"", stored: true);
+\end{lstlisting}
+  \item \textbf{Unicité des catégories} : \texttt{builder.HasIndex(e => e.Name).IsUnique();}
+  \item \textbf{Relations explicites} avec \texttt{HasOne/HasMany/WithOne/WithMany/HasForeignKey}, en précisant au passage le comportement à la suppression (\texttt{Restrict} pour Category $\rightarrow$ Product, \texttt{SetNull} pour Seller $\rightarrow$ Product et Product $\rightarrow$ OrderLine, \texttt{Cascade} pour Product $\rightarrow$ Review et Order $\rightarrow$ OrderLine).
+  \item \texttt{UsingEntity} sert à configurer une table de jointure d'une relation N-N \og implicite \fg{} (avec navigations \textit{skip}). Ici la seule relation N-N (Order/Product) passe par \texttt{OrderLine}, qui porte ses propres données (quantité, prix unitaire). Je l'ai donc gardée comme une vraie entité avec deux relations 1-N, ce qui est plus simple à requêter.
+\end{itemize}
+
+Deux migrations ont été générées : \texttt{AddPerformanceModel} (tout le modèle) et \texttt{AddProductIndexes} (index du bonus, partie 12). Toutes les expériences sont exposées dans un \texttt{LabController} (\texttt{/api/lab/...}), chaque endpoint renvoyant les mesures de \texttt{LabBench}. Les requêtes sont listées dans \texttt{FTELMarket.http}.
+
+\paragraph{Conditions de mesure.} Base remplie par le \texttt{DataSeeder} (100\,000 produits, 500\,000 avis, 50\,000 commandes, 200\,000 lignes, 10\,000 clients, 500 vendeurs, 20 catégories). Les temps sont ceux de \texttt{LabBench} (environnement Development, donc avec le log SQL dans la console activé, ce qui gonfle un peu les temps). Chaque mesure a été lancée au moins trois fois, je donne une valeur typique hors premier appel.
+
+\section{Données et instrumentation (partie 4)}
+
+\q{1}{À quoi servent Bogus et EFCore.BulkExtensions ?}
+\textbf{Bogus} est une librairie de génération de fausses données réalistes : on décrit des règles avec \texttt{Faker<T>} (\texttt{RuleFor(p => p.Name, f => f.Commerce.ProductName())}) et elle produit autant d'objets que voulu, dans la locale choisie (ici \texttt{"fr"}). Avec une graine fixe (\texttt{Randomizer.Seed}) le jeu de données est reproductible, ce qui permet de comparer des mesures entre deux exécutions.
+
+\textbf{EFCore.BulkExtensions} ajoute des opérations de masse au \texttt{DbContext} (\texttt{BulkInsert}, \texttt{BulkUpdate}, \texttt{BulkDelete}, \texttt{BulkInsertOrUpdate}...). Elles passent à côté du change tracker et utilisent le mécanisme natif de chargement du SGBD (\texttt{SqlBulkCopy} pour SQL Server, \texttt{COPY} pour PostgreSQL). C'est ce qui permet au seeder d'insérer environ 860\,000 lignes en quelques secondes.
+
+\q{2}{Utilité des quatre classes fournies}
+\begin{itemize}
+  \item \textbf{SqlQueryCounter} : service \textit{scoped} (donc un par requête HTTP) qui compte les commandes SQL exécutées et garde le texte des 12 premières. Il est thread-safe (\texttt{Interlocked} et un \texttt{Lock}).
+  \item \textbf{QueryCounterInterceptor} : un \texttt{DbCommandInterceptor} branché sur le \texttt{DbContext}. Il est appelé après chaque commande (reader, scalar, non-query, en sync et async) et alimente le compteur. Comme il est au niveau d'EF, il voit aussi les requêtes déclenchées \og en douce \fg{} par le lazy loading.
+  \item \textbf{LabBench} : outil de mesure. \texttt{WarmupAsync} fait une première requête pour absorber le coût de compilation du modèle et d'ouverture de connexion, \texttt{RunAsync} exécute une action en mesurant le temps (\texttt{Stopwatch}), la mémoire allouée (\texttt{GC.GetTotalAllocatedBytes}), le nombre de requêtes et une estimation du nombre de colonnes du premier \texttt{SELECT}. Il vide le change tracker entre deux mesures pour qu'elles ne s'influencent pas.
+  \item \textbf{DataSeeder} : vide les tables puis génère le jeu de données avec Bogus et l'insère par paquets de 20\,000 via \texttt{BulkInsertAsync}. Il réaligne ensuite les séquences d'identité puisque les Id ont été insérés explicitement (\texttt{KeepIdentity}). Il ne fait rien si la base contient déjà des vendeurs.
+\end{itemize}
+
+\q{3}{Explication des instructions ajoutées dans Program.cs}
+\begin{itemize}
+  \item \texttt{AddScoped<SqlQueryCounter>()} et \texttt{AddScoped<QueryCounterInterceptor>()} : enregistrent le compteur et l'intercepteur avec une durée de vie \textit{scoped}, le même compteur est donc partagé par le contrôleur, le \texttt{LabBench} et l'intercepteur pendant une requête HTTP.
+  \item \texttt{AddDbContext<FtelMarketDbContext>((serviceProvider, options) => ...)} : la surcharge qui reçoit le \texttt{IServiceProvider} permet de récupérer l'intercepteur depuis l'injection de dépendances.
+  \item \texttt{UseNpgsql(...)} : fournisseur PostgreSQL avec la chaîne de connexion \texttt{FtelMarket}.
+  \item \texttt{AddInterceptors(...)} : branche l'intercepteur sur toutes les commandes du contexte.
+  \item En développement seulement, \texttt{LogTo(...)} écrit dans la console chaque commande exécutée (le SQL et sa durée). Le filtre sur la catégorie \texttt{Database.Command} et le niveau \texttt{Information} évitent d'avoir tous les autres logs d'EF. \texttt{EnableSensitiveDataLogging()} affiche en plus la valeur des paramètres. Pratique pour le TP, mais à proscrire en production car on écrirait des données personnelles dans les logs.
+  \item \texttt{AddScoped<DataSeeder>()} et \texttt{AddScoped<LabBench>()} : rendent ces deux classes injectables.
+  \item Le bloc \texttt{using (var scope = app.Services.CreateScope())} : au démarrage il n'y a pas de requête HTTP, donc pas de scope ; on en crée un pour obtenir un \texttt{DbContext}. \texttt{Database.MigrateAsync()} applique les migrations en attente (la base est créée si besoin), puis \texttt{SeedAsync()} remplit la base si elle est vide.
+\end{itemize}
+
+\section{Insertions (partie 5)}
+
+Pour cet exercice j'ai créé une entité jetable \texttt{InsertTest} (Id, Label, Value, CreatedAt). La table est vidée par un \texttt{TRUNCATE ... RESTART IDENTITY} avant chaque test.
+
+\q{4}{Chronométrage des quatre stratégies}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}Xrrrrr}
+\toprule
+Stratégie & Lignes & Temps & ms / ligne & Cmd SQL & Mémoire \\
+\midrule
+(a) \texttt{AddAsync} + \texttt{SaveChangesAsync} dans la boucle & 1\,000 & $\approx$ 1\,000 ms & 1,0 & 1\,000 & 205 Mo \\
+(b) \texttt{AddAsync} en boucle + 1 \texttt{SaveChanges} & 20\,000 & $\approx$ 1\,100 ms & 0,05 & 20 & 297 Mo \\
+(b') \texttt{AddRangeAsync} + 1 \texttt{SaveChanges} & 20\,000 & $\approx$ 1\,300 ms & 0,065 & 20 & 297 Mo \\
+(c) \texttt{BulkInsertAsync} & 20\,000 & $\approx$ 50 ms & 0,0025 & 0 (*) & 5,5 Mo \\
+\bottomrule
+\end{tabularx}
+\end{center}
+{\small (*) le \texttt{COPY} est fait directement par Npgsql, il ne passe pas par les commandes EF et l'intercepteur ne le voit pas.}
+
+\medskip
+L'écart est énorme. La stratégie (a) fait un aller-retour réseau et une transaction par ligne : rapportée à 20\,000 lignes elle prendrait environ 20 secondes, soit 20 fois plus que (b) et 400 fois plus que (c). Elle alloue aussi beaucoup car à chaque \texttt{SaveChanges} le change tracker parcourt toutes les entités déjà suivies.
+
+Entre (b) et (b') la différence n'est pas significative : dans les deux cas EF regroupe les \texttt{INSERT} par paquets (20 commandes de 1\,000 \texttt{INSERT ... RETURNING "Id"} chacune), \texttt{AddRange} évite juste quelques appels de méthode. Les temps varient d'un essai à l'autre plus que l'écart entre les deux.
+
+\texttt{BulkInsertAsync} est environ 20 fois plus rapide que (b) et alloue 50 fois moins de mémoire.
+
+\q{5}{Pourquoi BulkInsertAsync est beaucoup plus rapide ?}
+Avec \texttt{SaveChanges}, EF génère une instruction \texttt{INSERT} par entité, avec 3 paramètres chacune, plus un \texttt{RETURNING "Id"} pour récupérer la clé générée et la réinjecter dans l'objet. Il faut aussi que le change tracker suive chaque entité (snapshot, détection des changements, mise à jour de l'état après sauvegarde). Côté PostgreSQL, chaque instruction est analysée et exécutée séparément.
+
+\texttt{BulkInsertAsync} sur PostgreSQL utilise la commande \texttt{COPY ... FROM STDIN (FORMAT BINARY)} : les lignes sont envoyées en un seul flux binaire, sans SQL à parser par ligne, sans paramètres, sans récupération des Id, et sans passer par le change tracker. C'est le mécanisme prévu par PostgreSQL pour le chargement en masse. En contrepartie on perd ce qu'apporte EF : les Id ne sont pas renseignés dans les objets par défaut, pas de gestion des relations ni des événements de sauvegarde.
+
+\section{IEnumerable vs IQueryable (partie 6)}
+
+\q{6}{Différence entre les deux requêtes (ToList puis Where, vs Where sur IQueryable)}
+Version A, le SQL généré n'a pas de \texttt{WHERE} :
+\begin{lstlisting}[style=sql]
+SELECT p."Id", p."CategoryId", ..., p."UpdatedAt" FROM "Products" AS p
+\end{lstlisting}
+Version B :
+\begin{lstlisting}[style=sql]
+SELECT p."Id", p."CategoryId", ..., p."UpdatedAt" FROM "Products" AS p
+WHERE p."Price" > 1500.0
+\end{lstlisting}
+Dans A, \texttt{ToListAsync()} exécute la requête tout de suite : les 100\,000 produits sont rapatriés et matérialisés, puis le \texttt{Where} est un \texttt{Enumerable.Where} de LINQ to Objects qui filtre en mémoire. Dans B, \texttt{productsB} est un \texttt{IQueryable} : le \texttt{Where} est ajouté à l'arbre d'expression et traduit en SQL, la base ne renvoie que les 24\,730 produits concernés. Résultat mesuré : 738 ms et 400 Mo alloués pour A, contre 302 ms et 96 Mo pour B, pour exactement le même résultat.
+
+\q{7}{Différence entre une requête Enumerable et une requête Queryable}
+Sur la requête \texttt{Where(Price > 1500).AsEnumerable().Count(Stock > 0)}, le \texttt{Where} est bien traduit en SQL (il est appliqué avant \texttt{AsEnumerable}), mais pas le \texttt{Count} : EF envoie un \texttt{SELECT} de toutes les colonnes avec \texttt{WHERE "Price" > 1500}, matérialise les 24\,730 entités, puis le comptage avec le filtre sur le stock se fait en C\#. Réécrite en
+\begin{lstlisting}[style=cs]
+await context.Products.Where(p => p.Price > 1500).CountAsync(p => p.Stock > 0);
+\end{lstlisting}
+le SQL devient \texttt{SELECT count(*)::int FROM "Products" AS p WHERE p."Price" > 1500.0 AND p."Stock" > 0} : une seule valeur revient. On passe de 220 ms / 98 Mo à 12 ms / 0,02 Mo.
+
+Un \texttt{IQueryable<T>} contient un arbre d'expression qu'un \textit{provider} (ici EF Core) traduit dans un autre langage (SQL) et exécute ailleurs, au moment de l'énumération. Un \texttt{IEnumerable<T>} est une simple séquence parcourue en mémoire : les opérateurs LINQ qui s'appliquent dessus prennent des délégués C\# et s'exécutent dans le processus .NET. Dès qu'on passe en \texttt{IEnumerable} (par \texttt{AsEnumerable}, un \texttt{ToList}, ou simplement en typant une variable ou un retour de méthode en \texttt{IEnumerable}), tout ce qui suit n'est plus envoyé à la base.
+
+\q{8}{Que se passe-t-il pour test1 à test4 ?}
+\begin{itemize}
+  \item \texttt{test1 = GetAllWithStock()} : rien n'est exécuté (0 requête, 0 ms). La méthode renvoie un \texttt{IEnumerable} qui est en réalité l'\texttt{EntityQueryable} d'EF, c'est de l'exécution différée. La requête partira à chaque fois que \texttt{test1} sera parcouru (et donc potentiellement plusieurs fois).
+  \item \texttt{test2 = GetAllWithStock().ToList()} : la requête est exécutée, avec le \texttt{WHERE p."Stock" > 0} en SQL (le \texttt{Where} avait été posé sur l'\texttt{IQueryable} avant le retour), 99\,822 lignes. Le type de retour de la méthode n'empêche pas la traduction de ce qui a été écrit à l'intérieur, mais tout ce que l'appelant ajouterait ensuite serait fait en mémoire.
+  \item \texttt{test3} (\texttt{AsEnumerable().Where().ToList()}) et \texttt{test4} (\texttt{ToList().Where().ToList()}) génèrent tous les deux un \texttt{SELECT} sans \texttt{WHERE} : les 100\,000 lignes arrivent et le filtre est fait en C\#.
+\end{itemize}
+La différence entre test3 et test4 est la façon de consommer le résultat. \texttt{AsEnumerable()} ne fait que changer le type statique : les lignes sont lues en streaming depuis le \texttt{DataReader} et filtrées au fil de l'eau, une seule liste (le résultat) est construite. \texttt{ToList()} au milieu matérialise d'abord une liste complète de 100\,000 produits, puis en construit une deuxième avec le filtre. test4 consomme donc plus de mémoire. Dans ma mesure l'écart reste faible (391 Mo contre 395 Mo, $\approx$ 1,1 s pour les deux) parce que les requêtes sont en mode tracking : le change tracker garde de toute façon une référence vers chaque entité lue, filtrée ou non. Dans les deux cas c'est la mauvaise solution, le filtre doit être fait en base.
+
+\q{9}{Where(p => EstEnPromo(p)) : que se passe-t-il ?}
+La requête lève une exception à l'exécution :
+\begin{lstlisting}
+InvalidOperationException: The LINQ expression 'DbSet<Product>()
+    .Where(p => LabController.EstEnPromo(p))' could not be translated. Either
+rewrite the query in a form that can be translated, or switch to client
+evaluation explicitly by inserting a call to 'AsEnumerable', ...
+\end{lstlisting}
+EF ne voit dans l'arbre d'expression qu'un appel à une méthode C\# compilée : il n'a pas accès à son contenu et ne peut pas la traduire en SQL. Depuis EF Core 3, l'évaluation côté client n'est plus faite silencieusement (sauf dans le \texttt{Select} final), justement pour éviter de charger toute la table sans s'en rendre compte. Il faut soit écrire la condition directement dans l'expression (\texttt{Where(p => p.Stock < 10)}), soit faire une méthode qui renvoie une \texttt{Expression<Func<Product, bool>>}.
+
+\q{10}{Avec une propriété calculée EstEnPromo dans Product}
+Même résultat, une \texttt{InvalidOperationException}, avec un message plus précis : \textit{\og Translation of member 'EstEnPromo' on entity type 'Product' failed. This commonly occurs when the specified member is unmapped. \fg}
+
+La propriété \texttt{public bool EstEnPromo => Stock < 10;} n'a pas de setter, EF ne la mappe donc sur aucune colonne. Pour lui c'est un membre inconnu, et comme pour la méthode il ne peut pas lire le corps compilé du getter. Pour pouvoir filtrer dessus en base il faudrait en faire une colonne (calculée par exemple, comme \texttt{FullName}) ou réécrire la condition dans la requête.
+
+\section{Chargement des relations (partie 7)}
+
+\q{11}{Lazy loading sur 200 produits}
+\texttt{SqlQueryCounter} compte \textbf{383 requêtes} (environ 150 ms) pour afficher 200 lignes. Dans la console on voit d'abord le \texttt{SELECT ... FROM "Products" LIMIT @p}, puis une rafale de petites requêtes du type :
+\begin{lstlisting}[style=sql]
+SELECT c."Id", c."Name" FROM "Categories" AS c WHERE c."Id" = @p LIMIT 1
+SELECT s."Id", s."CompanyName", s."Country" FROM "Sellers" AS s WHERE s."Id" = @p LIMIT 1
+SELECT r."Id", r."Comment", ... FROM "Reviews" AS r WHERE r."ProductId" = @p
+\end{lstlisting}
+C'est le problème \textbf{N+1} : 1 requête pour la liste, puis une requête par accès à une navigation non chargée, dans la boucle. On n'arrive pas à $1 + 3 \times 200 = 601$ car le change tracker fait de la résolution d'identité : une fois la catégorie 3 chargée, EF l'associe automatiquement à tous les produits suivis qui ont \texttt{CategoryId = 3}. Les 200 premiers produits n'utilisent que 20 catégories et 162 vendeurs distincts, d'où $1 + 20 + 162 + 200 = 383$. Les avis sont une collection, eux sont chargés pour chaque produit.
+
+Le problème est que ce coût est invisible dans le code (un simple \texttt{p.Category?.Name}), qu'il grandit avec le nombre de lignes, et que chaque requête paie la latence réseau. Sur une base distante, 383 allers-retours peuvent vite prendre plusieurs secondes.
+
+\q{12}{Eager loading avec Include}
+Il n'y a plus qu'\textbf{une seule requête} (environ 19 ms, 5,7 Mo) :
+\begin{lstlisting}[style=sql]
+SELECT p0."Id", ..., c."Id", c."Name", s."Id", s."CompanyName", s."Country",
+       r."Id", r."Comment", r."CreatedAt", r."ProductId", r."Rating"
+FROM (SELECT p."Id", ... FROM "Products" AS p LIMIT @p) AS p0
+INNER JOIN "Categories" AS c ON p0."CategoryId" = c."Id"
+LEFT JOIN "Sellers" AS s ON p0."SellerId" = s."Id"
+LEFT JOIN "Reviews" AS r ON p0."Id" = r."ProductId"
+ORDER BY p0."Id", c."Id", s."Id"
+\end{lstlisting}
+Quelques remarques :
+\begin{itemize}
+  \item le \texttt{LIMIT 200} est mis dans une sous-requête, pour limiter les produits et non les lignes de la jointure (sinon on aurait 200 lignes, donc une quarantaine de produits seulement) ;
+  \item \texttt{INNER JOIN} pour la catégorie car la clé étrangère est obligatoire, \texttt{LEFT JOIN} pour le vendeur (nullable) et pour les avis (un produit peut ne pas en avoir) ;
+  \item l'\texttt{ORDER BY} sur les clés sert à EF pour reconstruire le graphe d'objets en lisant le flux dans l'ordre ;
+  \item 21 colonnes par ligne, et la jointure sur la collection multiplie les lignes : 1\,000 lignes reviennent pour 200 produits (5 avis en moyenne), et les colonnes du produit, de la catégorie et du vendeur sont répétées sur chacune. C'est le début de l'explosion cartésienne vue en partie 8.
+\end{itemize}
+
+\q{13}{Explicit loading : quelles requêtes ?}
+Quatre requêtes, une par instruction :
+\begin{lstlisting}[style=sql]
+SELECT p."Id", ..., p."UpdatedAt" FROM "Products" AS p LIMIT 1
+SELECT c."Id", c."Name" FROM "Categories" AS c WHERE c."Id" = @p LIMIT 1
+SELECT s."Id", s."CompanyName", s."Country" FROM "Sellers" AS s WHERE s."Id" = @p LIMIT 1
+SELECT r."Id", r."Comment", r."CreatedAt", r."ProductId", r."Rating"
+FROM "Reviews" AS r WHERE r."ProductId" = @p
+\end{lstlisting}
+Ce sont les mêmes requêtes que le lazy loading, mais déclenchées explicitement par le développeur : on voit dans le code qu'une requête part. EF affiche aussi un avertissement car \texttt{First()} est utilisé sans \texttt{OrderBy} (le \og premier \fg{} produit n'est pas garanti). C'est utile pour charger une relation au cas par cas sur une entité déjà récupérée, mais appliqué dans une boucle on retombe sur le N+1 (383 requêtes sur 200 produits, voir le tableau Q15).
+
+\q{14}{Projection : différence avec Include}
+\begin{lstlisting}[style=sql]
+SELECT p0."Id", p0."Name", s."CompanyName" AS "SellerName", c."Name" AS "CategoryName",
+  (SELECT count(*)::int FROM "Reviews" AS r WHERE p0."Id" = r."ProductId") AS "ReviewCount",
+  (SELECT avg(r0."Rating"::double precision) FROM "Reviews" AS r0
+   WHERE p0."Id" = r0."ProductId") AS "AverageRating"
+FROM (SELECT p."Id", p."CategoryId", p."Name", p."SellerId" FROM "Products" AS p LIMIT @p) AS p0
+LEFT JOIN "Sellers" AS s ON p0."SellerId" = s."Id"
+INNER JOIN "Categories" AS c ON p0."CategoryId" = c."Id"
+\end{lstlisting}
+Seules les 6 colonnes utilisées sont lues (contre 21), et le nombre d'avis et la moyenne sont calculés par PostgreSQL dans des sous-requêtes. On récupère donc exactement 200 lignes au lieu de 1\,000, sans aucun avis transféré. Il n'y a pas non plus d'entité à matérialiser ni à suivre : ce sont des objets anonymes, non trackés. Mesures : 3 ms et 0,16 Mo, contre 19 ms et 5,7 Mo pour la version \texttt{Include}. C'est la bonne approche dès qu'on lit des données pour les afficher ou les renvoyer dans une API : on ne demande à la base que ce dont on a besoin et c'est elle qui fait les agrégats, là où elle est efficace (index sur \texttt{Reviews.ProductId}).
+
+\q{15}{Tableau de synthèse (200 produits)}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{4.3cm}cc>{\raggedright\arraybackslash}X}
+\toprule
+Stratégie & Nb requêtes SQL & Temps (ms) & Colonnes rapatriées \\
+\midrule
+Lazy loading & 383 & $\approx$ 150 & 11 (produit) + 2, 3 ou 5 par requête secondaire \\
+Eager \texttt{Include} & 1 & $\approx$ 19 & 21 (sur 1\,000 lignes) \\
+Explicit loading (200 produits) & 383 & $\approx$ 160 & 11 + 2, 3 ou 5 par requête secondaire \\
+Explicit loading (1 produit, code du sujet) & 4 & $\approx$ 2 & 11 + 2 + 3 + 5 \\
+Projection \texttt{Select} & 1 & $\approx$ 3 & 6 (sur 200 lignes) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+La mémoire allouée suit la même tendance : $\approx$ 13 Mo en lazy/explicit, 5,7 Mo avec \texttt{Include}, 0,16 Mo avec la projection.
+
+\section{Explosion cartésienne et AsSplitQuery (partie 8)}
+
+\q{16}{Single query vs split query}
+\textbf{Single query : 1 requête}. Les 10\,000 commandes sont jointes à leurs lignes, aux produits puis aux avis dans un seul \texttt{SELECT} de 29 colonnes. Chaque avis produit une ligne qui répète toutes les colonnes de la commande, de la ligne de commande et du produit (dont la description). En rejouant la requête dans \texttt{psql}, j'obtiens \textbf{201\,306 lignes pour environ 82 Mo} de données brutes. EF indique entre 1\,010 et 1\,260 ms pour l'exécution de la commande (\texttt{Executed DbCommand}).
+
+\textbf{Split query : 3 requêtes}, une par niveau de collection : les commandes (10\,000 lignes, 1 Mo), les lignes avec leur produit (39\,781 lignes, 11 Mo), puis les avis (197\,903 lignes, 23 Mo). Chaque requête refait la sélection des 10\,000 commandes en sous-requête, avec un \texttt{ORDER BY o."Id"} ajouté par EF pour que les trois requêtes travaillent sur le même ensemble. Au total, 247\,684 lignes mais seulement $\approx$ 35 Mo, car chaque requête ne renvoie que les colonnes de son niveau. Temps des commandes : 1, $\approx$ 105 et $\approx$ 290 ms, soit environ 400 ms au lieu de 1,1 s.
+
+\begin{center}
+\begin{tabular}{lccccc}
+\toprule
+Mode & Requêtes & Lignes & Volume & Temps SQL & Temps total (\texttt{LabBench}) \\
+\midrule
+Single query & 1 & 201\,306 & $\approx$ 82 Mo & $\approx$ 1\,150 ms & $\approx$ 4\,500 ms \\
+Split query & 3 & 247\,684 & $\approx$ 35 Mo & $\approx$ 400 ms & $\approx$ 3\,850 ms \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Le gain côté SQL est net (presque 3 fois plus rapide, plus de 2 fois moins de données). Sur le temps total, l'écart est plus faible : dans les deux cas EF doit matérialiser et suivre environ 250\,000 entités (10\,000 commandes, 40\,000 lignes, près de 33\,000 produits distincts, 198\,000 avis), ce qui représente l'essentiel du temps et environ 1 Go d'allocations. Ici les collections sont en chaîne (Lines $\rightarrow$ Product $\rightarrow$ Reviews), donc le nombre de lignes du single query reste proche du nombre d'avis. L'explosion serait bien pire avec deux collections sœurs (par exemple \texttt{Include(p => p.Reviews).Include(p => p.OrderLines)}) où le nombre de lignes devient le produit des deux tailles.
+
+\q{17}{Quel est le compromis du split query ?}
+\begin{itemize}
+  \item Plusieurs allers-retours vers la base au lieu d'un : sur une base à forte latence ou pour de petits volumes, le single query peut être plus rapide.
+  \item Pas de cohérence garantie entre les requêtes : si des données sont modifiées entre la 1\textsuperscript{re} et la 3\textsuperscript{e} requête, le graphe peut être incohérent (sauf à utiliser une transaction en isolation \textit{serializable} ou \textit{snapshot}).
+  \item La sous-requête de départ est réexécutée à chaque fois (ici les 10\,000 commandes sont relues 3 fois), et un \texttt{Skip/Take} doit avoir un \texttt{OrderBy} stable, sinon les requêtes ne travaillent pas sur les mêmes lignes.
+  \item Selon le provider, les résultats de toutes les requêtes peuvent devoir être mis en mémoire tampon.
+\end{itemize}
+En pratique on le réserve aux \texttt{Include} sur des collections volumineuses, ou on le configure globalement avec \texttt{UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery)} puis on repasse en \texttt{AsSingleQuery()} au cas par cas.
+
+\section{AsNoTracking (partie 9)}
+
+\q{18}{Écart de temps et de mémoire sur 50\,000 entités}
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+& Temps & Mémoire allouée & Entrées dans le change tracker \\
+\midrule
+Tracking (défaut) & $\approx$ 495 ms & 252 Mo & 50\,000 \\
+\texttt{AsNoTracking()} & $\approx$ 240 ms & 146 Mo & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+Sans suivi, la requête est environ 2 fois plus rapide et alloue 42 \% de mémoire en moins. Le SQL est identique : la différence vient uniquement du travail d'EF, qui en mode tracking crée une \texttt{InternalEntityEntry} par entité, garde un instantané des valeurs originales pour détecter les modifications et alimente la table d'identité. Pour un \texttt{GET} qui renvoie des données sans les modifier, ce travail est inutile.
+
+\q{19}{AsNoTracking puis SaveChanges sur une entité modifiée}
+Il ne se passe rien, et sans erreur. J'ai testé sur le produit 1 : stock passé de 98 à 99 en mémoire, \texttt{SaveChangesAsync()} renvoie \textbf{0} ligne écrite et la base contient toujours 98. Le contexte ne connaît pas l'entité, il n'a rien à comparer et ne génère aucun \texttt{UPDATE}. C'est un piège : la modification est perdue silencieusement. Pour la sauvegarder il faut rattacher l'entité au contexte (\texttt{context.Update(product)}, qui marque toutes les colonnes comme modifiées, ou \texttt{Attach} puis marquer la propriété modifiée), ou plus simplement la recharger en mode tracking.
+
+\q{20}{AsNoTracking puis lazy loading}
+Dans les anciennes versions d'EF Core, une exception était levée (\textit{DetachedLazyLoadingWarning}). Depuis EF Core 8, le lazy loading fonctionne aussi sur les entités non suivies, et c'est ce que j'observe avec EF Core 10 : les proxies sont bien créés et les navigations se chargent. Par contre on obtient \textbf{601 requêtes} pour les 200 produits ($1 + 3 \times 200$), contre 383 en mode tracking. Sans change tracker il n'y a plus de résolution d'identité : la même catégorie est rechargée pour chaque produit, et j'obtiens 200 instances différentes de \texttt{Category} pour seulement 20 catégories réelles. On cumule donc le N+1 et des doublons en mémoire. \texttt{AsNoTracking} doit aller avec un chargement explicite des données dont on a besoin (\texttt{Include} ou projection).
+
+\section{Pagination (partie 10)}
+
+\q{21}{Différences entre pageBad et pageGood}
+\textbf{pageBad} exécute \texttt{SELECT ... FROM "Products"} sans \texttt{WHERE} ni \texttt{LIMIT} : les 100\,000 produits sont transférés, matérialisés et suivis, puis \texttt{Skip/Take} est appliqué sur la liste en mémoire pour en garder 20. Mesure : 700 à 900 ms et 400 Mo alloués pour 20 lignes affichées. De plus il n'y a pas de tri : l'ordre renvoyé par PostgreSQL n'est pas garanti, deux appels peuvent donner des pages qui se chevauchent ou sautent des produits.
+
+\textbf{pageGood} est traduit en
+\begin{lstlisting}[style=sql]
+SELECT p."Id", ... FROM "Products" AS p ORDER BY p."Id" LIMIT @p1 OFFSET @p
+\end{lstlisting}
+La base ne renvoie que 20 lignes, dans un ordre déterministe, en utilisant l'index de la clé primaire. Mesure : 1 ms et 0,1 Mo pour la page 0, 7 ms pour la page 2\,500. Cette légère hausse vient de l'\texttt{OFFSET} : PostgreSQL doit quand même parcourir et ignorer les 50\,000 premières lignes. Pour des pages très lointaines ou un défilement infini on préfèrerait une pagination par clé (\textit{keyset} : \texttt{WHERE p."Id" > @dernierId ORDER BY p."Id" LIMIT 20}). Le \texttt{OrderBy} est indispensable, EF affiche d'ailleurs un avertissement quand on utilise \texttt{Skip/Take} sans tri.
+
+\section{Bonus}
+
+\subsection*{Catalogue haute volumétrie (partie 11)}
+L'endpoint \texttt{GET /api/catalog/products} (\texttt{CatalogController}) reprend les conclusions précédentes :
+\begin{itemize}
+  \item tout est construit sur un \texttt{IQueryable} en \texttt{AsNoTracking} ; chaque filtre (\texttt{search} en \texttt{ILIKE} sur le nom et la description, catégorie, vendeur, prix min/max, stock, note minimale) n'est ajouté que s'il est renseigné ;
+  \item projection directe vers un DTO, la note moyenne, le nombre d'avis et la quantité vendue étant calculés en SQL ;
+  \item tri demandé + tri secondaire sur l'Id pour une pagination stable, \texttt{pageSize} borné à 100, \texttt{LIMIT/OFFSET} en base ;
+  \item les mesures (temps, requêtes, lignes, entités suivies, mémoire) sont renvoyées avec la page.
+\end{itemize}
+Les sous-requêtes corrélées sur les avis sont efficaces quand seules 20 lignes sont concernées, mais très lentes quand on filtre ou trie sur la note : PostgreSQL doit alors les évaluer pour les 100\,000 produits (1,3 s). Dans ce cas, je passe par une autre forme de requête : les avis sont agrégés une seule fois (\texttt{GROUP BY "ProductId"}) puis joints aux produits, ce qui ramène ce cas à $\approx$ 550 ms.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}Xcccc}
+\toprule
+Paramètres & Résultats & Requêtes & Temps & Mémoire \\
+\midrule
+aucun (tri par date) & 100\,000 & 2 & $\approx$ 20--60 ms & 0,14 Mo \\
+\texttt{categoryId=3, minPrice=100, maxPrice=500, sortBy=price} & 1\,857 & 2 & $\approx$ 8 ms & 0,16 Mo \\
+\texttt{sellerId=12, sortBy=price desc} & 196 & 2 & $\approx$ 4 ms & 0,13 Mo \\
+\texttt{search=chair, inStockOnly=true} & 12\,047 & 2 & $\approx$ 200 ms & 0,15 Mo \\
+\texttt{page=4000, sortBy=name} & 100\,000 & 2 & $\approx$ 130 ms & 0,13 Mo \\
+\texttt{sortBy=reviews desc, pageSize=100} & 100\,000 & 2 & $\approx$ 400 ms & 0,2 Mo \\
+\texttt{minRating=4.5, sortBy=rating desc} & 2\,734 & 2 & $\approx$ 550 ms & 0,16 Mo \\
+\bottomrule
+\end{tabularx}
+\end{center}
+Il y a toujours 2 requêtes (le \texttt{COUNT} pour le total, puis la page) et aucune entité suivie. Pour aller plus loin, il faudrait un index trigramme (\texttt{pg\_trgm}) pour la recherche \texttt{ILIKE '\%...\%'}, et dénormaliser la note moyenne et le nombre d'avis dans \texttt{Products} (mis à jour à l'ajout d'un avis) pour que les tris sur ces critères puissent utiliser un index.
+
+\subsection*{Index, ExecuteUpdate et TagWith (partie 12)}
+\textbf{Index.} La migration \texttt{AddProductIndexes} ne crée en fait que \texttt{IX\_Products\_Price} : EF crée déjà un index sur chaque clé étrangère, donc \texttt{IX\_Products\_CategoryId} existait depuis la première migration. Mesures avec \texttt{EXPLAIN ANALYZE} :
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Filtre & Sans index sur Price & Avec index \\
+\midrule
+\texttt{Price > 1990} (473 lignes) & Seq Scan, $\approx$ 10 ms & Bitmap Index Scan, $\approx$ 1,6 ms \\
+\texttt{Price > 1500} (24\,730 lignes) & Seq Scan, $\approx$ 11 ms & Bitmap Index Scan, $\approx$ 11--13 ms \\
+\bottomrule
+\end{tabular}
+\end{center}
+L'index n'aide que si le filtre est sélectif : quand un quart de la table correspond, lire l'index puis les pages coûte autant que parcourir toute la table.
+
+\textbf{ExecuteUpdate.} Remise de 10 \% sur les 5\,010 produits de la catégorie 3 :
+\begin{itemize}
+  \item charger, modifier en boucle, \texttt{SaveChanges} : $\approx$ 800 ms, 78 Mo, 7 commandes (1 \texttt{SELECT} puis des lots d'\texttt{UPDATE ... WHERE "Id" = @p}) ;
+  \item \texttt{ExecuteUpdateAsync} : $\approx$ 40 à 100 ms, 0,02 Mo, une seule commande \texttt{UPDATE "Products" AS p SET "Price" = p."Price" * 0.9 WHERE p."CategoryId" = 3}.
+\end{itemize}
+Attention, \texttt{ExecuteUpdate} contourne le change tracker : les entités déjà chargées dans le contexte ne sont pas mises à jour, et il n'y a ni contrôle de concurrence ni intercepteurs de sauvegarde.
+
+\textbf{TagWith.} \texttt{.TagWith("TP3 - filtre prix + catégorie")} ajoute un commentaire SQL en tête de la requête (\texttt{-- TP3 - filtre prix + catégorie}), ce qui permet de la retrouver facilement dans les logs EF, dans \texttt{pg\_stat\_statements} ou dans un profiler.
+
+\section{Conclusion}
+Ce TP montre que la plupart des problèmes de performance avec EF Core ne viennent pas de l'ORM lui-même mais de l'endroit où le travail est fait. Ce que je retiens :
+\begin{itemize}
+  \item garder des \texttt{IQueryable} le plus longtemps possible pour que filtres, agrégats et pagination soient faits par la base ;
+  \item éviter le lazy loading dans une boucle, et préférer une projection \texttt{Select} quand on lit des données ;
+  \item surveiller le nombre de lignes renvoyées par les \texttt{Include} de collections, et utiliser \texttt{AsSplitQuery} quand elles explosent ;
+  \item \texttt{AsNoTracking} pour la lecture seule, \texttt{BulkInsert} et \texttt{ExecuteUpdate} pour les traitements de masse ;
+  \item toujours regarder le SQL généré et mesurer : plusieurs résultats (le 383 au lieu de 601 du lazy loading, le lazy loading qui fonctionne en no-tracking, l'index sur le prix inutile pour un filtre peu sélectif) n'étaient pas ceux que j'attendais avant de lancer les tests.
+\end{itemize}
+
+\end{document}
