@@ -1,0 +1,22 @@
+name: ftelmarket-tp3
+
+services:
+  ftelmarket-postgres:
+    image: postgres:17-alpine
+    container_name: ftelmarket-postgres
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: ftelmarket
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ftelmarket"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:

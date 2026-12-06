@@ -1,0 +1,122 @@
+@FTELMarket_HostAddress = http://localhost:5082/api
+
+GET {{FTELMarket_HostAddress}}/categories
+Accept: application/json
+
+###
+
+GET {{FTELMarket_HostAddress}}/products
+Accept: application/json
+
+###
+
+GET {{FTELMarket_HostAddress}}/products/1
+Accept: application/json
+
+###
+
+POST {{FTELMarket_HostAddress}}/products
+Content-Type: application/json
+
+{
+  "name": "Elden Ring",
+  "description": "Édition de lancement.",
+  "price": 29.9,
+  "stock": 2,
+  "categoryId": 1
+}
+
+###
+
+PUT {{FTELMarket_HostAddress}}/products/1
+Content-Type: application/json
+
+{
+  "name": "The Last of Us Part II",
+  "description": "Boîte et notice, disque sans rayure.",
+  "price": 17.5,
+  "stock": 2,
+  "categoryId": 1
+}
+
+###
+
+DELETE {{FTELMarket_HostAddress}}/products/1
+
+###
+
+# ---------- TP3 : laboratoire EF Core ----------
+
+@Lab = {{FTELMarket_HostAddress}}/lab
+
+# Partie 5 : loop-save | loop-add | add-range | bulk
+POST {{Lab}}/insert/bulk
+
+###
+
+# Partie 6
+GET {{Lab}}/enumerable-vs-queryable
+
+###
+
+GET {{Lab}}/as-enumerable-count
+
+###
+
+GET {{Lab}}/deferred-execution
+
+###
+
+GET {{Lab}}/promo/method
+
+###
+
+GET {{Lab}}/promo/property
+
+###
+
+# Partie 7 : lazy | eager | explicit | explicit-200 | projection
+GET {{Lab}}/loading/lazy
+
+###
+
+# Partie 8 : single | split
+GET {{Lab}}/cartesian/split
+
+###
+
+# Partie 9
+GET {{Lab}}/tracking
+
+###
+
+POST {{Lab}}/tracking/save
+
+###
+
+GET {{Lab}}/tracking/lazy
+
+###
+
+# Partie 10
+GET {{Lab}}/pagination?page=0
+
+###
+
+# Partie 12 (bonus)
+GET {{Lab}}/bonus/filter?minPrice=1990&categoryId=3
+
+###
+
+# execute-update | load-loop
+POST {{Lab}}/bonus/discount/execute-update
+
+###
+
+# Partie 11 (bonus) : catalogue
+GET {{FTELMarket_HostAddress}}/catalog/products?page=1&pageSize=20&search=chair&inStockOnly=true&minRating=3&sortBy=rating&sortDescending=true
+
+###
+
+# Remet la base dans son état initial (≈ 860 000 lignes)
+POST {{Lab}}/reseed
